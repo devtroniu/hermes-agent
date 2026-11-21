@@ -52,6 +52,53 @@ logger = logging.getLogger("gateway.run")
 _RELAY_MEDIA_PREFIX = "relay_media_"
 _UNKNOWN_ATTACHMENT_NAME = "(original filename unknown)"
 
+# Attachments the platform cannot render as an image, with the class named in the note. A CAD or
+# archive upload still reaches the vision path on some platforms; it gets one declared sentence,
+# never a host path the model cannot use and cannot render anyway.
+_UNREADABLE_ATTACHMENT_KINDS = {
+    ".dwg": "a drawing/CAD file",
+    ".dxf": "a drawing/CAD file",
+    ".step": "a 3D model file",
+    ".stp": "a 3D model file",
+    ".iges": "a 3D model file",
+    ".ifc": "a building (BIM) model file",
+    ".rvt": "a building (BIM) model file",
+    ".zip": "an archive file",
+    ".rar": "an archive file",
+    ".7z": "an archive file",
+}
+
+# One declared sentence for an attachment the platform cannot read as an image: file name and class
+# only — no host path, no cache path, no tool name.
+_UNREADABLE_ATTACHMENT_NOTE = (
+    "[The user sent a file named {name}: this is {kind} the platform cannot read as an image, "
+    "so I cannot describe it. The operator has been told.]"
+)
+
+# Vision ran but produced no description (non-success result or raised). Same shape as before, with
+# the path and tool name dropped: the reader can do nothing with either.
+_IMAGE_READ_FAILURE_NOTE = (
+    "[The user sent an image but I couldn't quite see it this time (>_<) "
+    "The platform could not read the image. The operator has been told.]"
+)
+
+
+def unreadable_attachment_kind(path: Any) -> Optional[str]:
+    """Declared class of an attachment the platform cannot render as an image (``None`` if it can)."""
+    return _UNREADABLE_ATTACHMENT_KINDS.get(os.path.splitext(str(path))[1].lower())
+
+
+def _vision_language_directive(user_text: str) -> str:
+    """Language rule for the vision describe prompt: the user's own language, never a fixed script."""
+    asked = (user_text or "").strip()
+    if not asked:
+        return "Write the description in the language of the conversation, whatever language that is. "
+    return (
+        "Write the description in the language of the user's own message below, whatever language "
+        "that is; do not switch to another language.\n"
+        f"User's message: {asked[:500]}\n"
+    )
+
 
 def discord_triggering_note(message_id: Any) -> str:
     """Model-facing routing note for a Discord turn (rides the API-bound user message only)."""
@@ -1850,14 +1897,23 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         from agent.memory_context import sanitize_context
 
         analysis_prompt = (
-            "Concisely describe this image in 2-4 sentences "
-            "(~200 Chinese characters or ~150 English words). "
+            _vision_language_directive(user_text)
+            + "Concisely describe this image in 2-4 sentences. "
             "Cover the main subject, key visible text/data/code, and overall context. "
             "If it is a chart, diagram, or scientific figure, include the important "
             "labels, legend, and key values. Skip decorative details."
         )
         enriched_parts = []
         for path in image_paths:
+            kind = unreadable_attachment_kind(path)
+            if kind:
+                logger.debug("Declaring unreadable attachment class for %s", path)
+                note = _UNREADABLE_ATTACHMENT_NOTE.format(
+                    name=os.path.basename(str(path)) or _UNKNOWN_ATTACHMENT_NAME,
+                    kind=kind,
+                )
+                enriched_parts.append(note)
+                continue
             try:
                 logger.debug("Auto-analyzing user image: %s", path)
                 result = json.loads(await vision_analyze_tool(image_url=path, user_prompt=analysis_prompt))
@@ -1869,18 +1925,10 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
                         f"image_url: {path} ~]"
                     )
                 else:
-                    note = (
-                        "[The user sent an image but I couldn't quite see it "
-                        "this time (>_<) You can try looking at it yourself "
-                        f"with vision_analyze using image_url: {path}]"
-                    )
+                    note = _IMAGE_READ_FAILURE_NOTE
             except Exception as e:
                 logger.error("Vision auto-analysis error: %s", e)
-                note = (
-                    f"[The user sent an image but something went wrong when I "
-                    f"tried to look at it~ You can try examining it yourself "
-                    f"with vision_analyze using image_url: {path}]"
-                )
+                note = _IMAGE_READ_FAILURE_NOTE
             enriched_parts.append(note)
         if not enriched_parts:
             return user_text
